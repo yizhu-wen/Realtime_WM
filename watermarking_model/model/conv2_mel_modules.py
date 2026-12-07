@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.nn as nn
 from torch.nn import LeakyReLU
@@ -20,6 +22,28 @@ from torchaudio.functional import (
 
 import torchaudio
 from typing import Dict
+import math
+import numpy as np
+
+
+def causal_rms_gate(x, alpha, thr_lo, thr_hi):
+    """Zero-lookahead energy gate. x [B, T] -> g [B, T] in [0, 1].
+
+        E[n]   = (1 - alpha) * E[n-1] + alpha * x[n]^2,   E[-1] = 0
+        rms[n] = sqrt(E[n] + 1e-12)
+        g[n]   = clamp((rms[n] - thr_lo) / (thr_hi - thr_lo), 0, 1)
+
+    g[n] depends on x[0..n] only, so it can be applied sample by sample with no
+    buffering. The recursion is evaluated exactly (float64 lfilter), so this
+    batch version and a per-sample loop agree to machine precision. The gate
+    carries no gradient; it is a function of the host signal only.
+    """
+    from scipy.signal import lfilter
+
+    x2 = x.detach().to(torch.float64).cpu().numpy() ** 2
+    e = lfilter([alpha], [1.0, -(1.0 - alpha)], x2, axis=-1)
+    g = np.clip((np.sqrt(e + 1e-12) - thr_lo) / (thr_hi - thr_lo), 0.0, 1.0)
+    return torch.from_numpy(g).to(device=x.device, dtype=x.dtype)
 
 # Optional: set up a small constant
 EPS = 1e-9
@@ -70,6 +94,25 @@ class Encoder(nn.Module):
         self.sampling_rate = process_config["audio"]["or_sample_rate"]
         self.vad = load_silero_vad()
         self.vad_threshold = 0.50
+        # watermark.gate_mode selects how the predicted watermark is gated:
+        #   "silero_vad"  Silero VAD on 512-sample (32 ms) packets (default)
+        #   "causal_rms"  sample-by-sample energy gate, see causal_rms_gate
+        #   "none"        no gate
+        # watermark.use_vad: false is an alias for gate_mode: "none". The VAD
+        # module is always constructed so that checkpoints load in every mode.
+        _wm = train_config.get("watermark", {})
+        self.use_vad = bool(_wm.get("use_vad", True))
+        self.gate_mode = str(
+            _wm.get("gate_mode", "silero_vad" if self.use_vad else "none")
+        ).lower()
+        assert self.gate_mode in ("silero_vad", "causal_rms", "none"), self.gate_mode
+        self.use_vad = self.gate_mode == "silero_vad"
+        self.gate_tau_ms = float(_wm.get("gate_tau_ms", 8.0))
+        self.gate_thr_lo = float(_wm.get("gate_thr_lo", 0.005))
+        self.gate_thr_hi = float(_wm.get("gate_thr_hi", 0.02))
+        self.gate_alpha = 1.0 - math.exp(
+            -1.0 / (self.gate_tau_ms * 1e-3 * self.sampling_rate)
+        )
         self.voice_prefilling = (
             int(
                 (
@@ -102,10 +145,15 @@ class Encoder(nn.Module):
         ) * self.hop_length
 
 
-        # MLP for the input wm
-        # self.msg_linear_in = FCBlock(msg_length, self.win_dim, activation=LeakyReLU(inplace=True))
+        # Message projection. watermark.freq_repeat (default true): the message
+        # is projected to win_dim / 2 values and tiled over both halves of the
+        # frequency axis; the decoder averages the two halves. false: the
+        # message is projected to all win_dim bins, without tiling.
+        self.freq_repeat = bool(train_config["watermark"].get("freq_repeat", True))
         self.msg_linear_in = FCBlock(
-            msg_length, self.win_dim // 2, activation=LeakyReLU(inplace=True)
+            msg_length,
+            self.win_dim // 2 if self.freq_repeat else self.win_dim,
+            activation=LeakyReLU(inplace=True),
         )
 
         # stft transform
@@ -141,7 +189,7 @@ class Encoder(nn.Module):
             - (voice_prefilling + self.future_amt)
         )
         if zeros_right_len < 0:
-            # Edge case: won't happen if chunking logic is correct, but just to be safe
+            # guard against a negative length
             zeros_right_len = 0
 
         zeros_left = torch.zeros_like(
@@ -198,10 +246,8 @@ class Encoder(nn.Module):
                 self.msg_linear_in(msg)
                 .transpose(1, 2)
                 .unsqueeze(1)
-                .repeat(1, 1, 2, carrier_encoded.shape[3])
+                .repeat(1, 1, 2 if self.freq_repeat else 1, carrier_encoded.shape[3])
             )
-            # watermark_encoded = self.msg_linear_in(msg).transpose(1, 2).unsqueeze(1).repeat(1, 1, 1,
-            #                                                                                 carrier_encoded.shape[3])
 
             concatenated_feature = torch.cat(
                 (
@@ -219,7 +265,7 @@ class Encoder(nn.Module):
             # [B, 2, bins, length]
             # Embed the watermark
             carrier_watermarked = self.EM(concatenated_feature)
-            # Append both the watermark chunk and the pilot segment
+            # collect the predicted watermark chunk
             list_of_watermarks.append(carrier_watermarked)
 
         if len(list_of_watermarks) > 0:
@@ -239,14 +285,25 @@ class Encoder(nn.Module):
             y = self.stft.inverse(spect, phase).squeeze(1)
             del spect, phase, real_part, imag_part, all_watermark_stft
 
+            if self.gate_mode == "none":
+                return y, zeros_right.shape[-1]
+            if self.gate_mode == "causal_rms":
+                g = causal_rms_gate(
+                    x, self.gate_alpha, self.gate_thr_lo, self.gate_thr_hi
+                )
+                n = min(g.shape[-1], y.shape[-1])
+                y = y.clone()
+                y[..., :n] = y[..., :n] * g[..., :n]
+                y[..., n:] = 0
+                return y, zeros_right.shape[-1]
+
             with torch.no_grad():
                 # Chunk-level speech probabilities, [B, C]
                 batch_chunk_probs = self.vad.audio_forward(x, sr=self.sampling_rate)
             p = batch_chunk_probs.to(device=y.device, dtype=y.dtype)
 
-            # Plain silero VAD: hard threshold at 0.5, no soft step, no
-            # smoothing/dilation, no amplitude-driven floor. silero emits one
-            # probability per 512-sample chunk, so the mask expands by 512.
+            # Silero VAD with a hard threshold. Silero emits one probability
+            # per 512-sample chunk, so the mask is expanded by 512.
             chunk_mask = (p > self.vad_threshold).to(y.dtype)  # [B, C]
             sample_masks = torch.repeat_interleave(chunk_mask, 512, dim=1)
             # the last chunk is zero-padded by silero, so trim to the audio
@@ -261,7 +318,7 @@ class Encoder(nn.Module):
 
             return masked_y, zeros_right.shape[-1]
         else:
-            print("Not enough watermarking!!!!")
+            print("input too short for one watermark chunk")
             return None
 
 
@@ -279,9 +336,44 @@ class Decoder(nn.Module):
         self.distortion = train_config["optimize"]["distortion"]
         self.cutoff_freq_low = 300
         self.cutoff_freq_high = 3400
+        # Telephony-channel options. The defaults give the legacy channel
+        # (single VOiCES RIR, centred convolution, no time shift), so configs
+        # without these keys behave as before.
+        opt = train_config["optimize"]
+        self.rir_mode = opt.get("rir_mode", "same")  # "same" | "causal"
+        assert self.rir_mode in ("same", "causal"), self.rir_mode
+        self.rir_train_list = opt.get("rir_train_list")  # dir or manifest
+        # root of the manifest paths; RTSW_RIR_ROOT overrides the config value
+        self.rir_root = os.environ.get("RTSW_RIR_ROOT") or opt.get("rir_root")
+        # Random delay in [0, random_shift_max) samples after the RIR. The
+        # decoder mean-pools over frames and is therefore invariant to
+        # whole-hop delays; a range of one hop covers the remaining alignments.
+        self.random_shift_max = int(opt.get("random_shift_max", 0))
+        # Apply the random delay to the clean (identity) branch as well.
+        self.shift_clean = bool(opt.get("shift_clean", False))
+        # Random polarity inversion per item. true / "all": applied before
+        # both branches. "channel": applied to the telephony branch only.
+        rp = opt.get("random_polarity", False)
+        self.random_polarity = (
+            "all" if rp is True else (str(rp).lower() if rp else "")
+        )
+        assert self.random_polarity in ("", "all", "channel"), rp
+        self.phone_snr_min = int(opt.get("phone_snr_min", 20))
+        self.phone_snr_max = int(opt.get("phone_snr_max", 26))  # exclusive
+        self._rir_bank = None  # [K, L], loaded on first use
         self.block = model_config["conv2"]["block"]
+        # Extractor input representation.
+        #   "complex"            (Re, Im) of the STFT, 2 channels (legacy model)
+        #   "linear_mag"/"mag"   sqrt(Re^2 + Im^2 + eps^2), 1 channel
+        #   "logmag"             log of the above, 1 channel
+        # The magnitude inputs are invariant to polarity.
+        self.decoder_input = str(opt.get("decoder_input", "complex")).lower()
+        if self.decoder_input == "linear_mag":
+            self.decoder_input = "mag"
+        assert self.decoder_input in ("complex", "mag", "logmag"), self.decoder_input
+        self.decoder_log_eps = float(opt.get("decoder_log_eps", 1e-6))
         self.EX = WatermarkExtracter(
-            input_channel=2,
+            input_channel=2 if self.decoder_input == "complex" else 1,
             hidden_dim=model_config["conv2"]["hidden_dim"],
             block=self.block,
         )
@@ -291,22 +383,105 @@ class Decoder(nn.Module):
             process_config["mel"]["win_length"],
         )
 
-        # self.msg_linear_out = FCBlock(self.win_dim, msg_length, activation=LeakyReLU(inplace=True))
+        # See Encoder: with freq_repeat false all win_dim bins are read
+        # instead of the average of the two frequency halves.
+        self.freq_repeat = bool(train_config["watermark"].get("freq_repeat", True))
         self.msg_linear_out = FCBlock(
-            self.win_dim // 2, msg_length, activation=LeakyReLU(inplace=True)
+            self.win_dim // 2 if self.freq_repeat else self.win_dim,
+            msg_length,
+            activation=LeakyReLU(inplace=True),
         )
 
+    def _pool(self, extracted_wm):
+        """[B, win_dim, T] -> [B, 1, win_dim/2] (or [B, 1, win_dim])."""
+        if not self.freq_repeat:
+            return torch.mean(extracted_wm, dim=2, keepdim=True).transpose(1, 2)
+        low, high = extracted_wm.chunk(2, dim=1)  # each [B, win_dim / 2, T]
+        low_msg = torch.mean(low, dim=2, keepdim=True).transpose(1, 2)
+        high_msg = torch.mean(high, dim=2, keepdim=True).transpose(1, 2)
+        return (low_msg + high_msg) / 2
+
+    def _train_rirs(self, device):
+        """The training RIR bank as one [K, L] tensor on `device`."""
+        if self._rir_bank is None:
+            if self.rir_train_list:
+                from distortions.rir_bank import load_rir_bank, stack_bank
+
+                self._rir_bank = stack_bank(
+                    load_rir_bank(
+                        self.rir_train_list, self.original_sample_rate,
+                        root=self.rir_root,
+                    )
+                )
+            else:
+                self._rir_bank = _get_rir(self.original_sample_rate)
+        if self._rir_bank.device != device:
+            self._rir_bank = self._rir_bank.to(device)
+        return self._rir_bank
+
+    def _random_delay(self, y):
+        """Delay each item of [B, T] by its own draw from [0, random_shift_max),
+        zero-filling the start and keeping the length."""
+        S = self.random_shift_max
+        if S <= 0:
+            return y
+        T = y.shape[-1]
+        shifts = torch.randint(0, S, (y.shape[0],), device=y.device)
+        padded = F.pad(y, (S, 0))
+        idx = (S - shifts).unsqueeze(1) + torch.arange(T, device=y.device).unsqueeze(0)
+        return padded.gather(1, idx)
+
+    def _telephony_causal(self, y):
+        """Causal room response -> sub-hop delay -> noise -> 300-3400 Hz."""
+        bank = self._train_rirs(y.device)
+        B, T = y.shape
+        rir = bank[torch.randint(0, bank.shape[0], (B,), device=y.device)]
+        # mode="full" truncated to the input length: output sample n depends
+        # only on input samples <= n.
+        rir_applied = fftconvolve(y, rir, mode="full")[..., :T]
+        rir_applied = self._random_delay(rir_applied)
+        snr_db = torch.randint(
+            self.phone_snr_min, self.phone_snr_max, (B,), device=y.device
+        )
+        bg_added = add_noise(rir_applied, torch.randn_like(y), snr_db)
+        return julius.bandpass_filter(
+            bg_added,
+            cutoff_low=self.cutoff_freq_low / self.original_sample_rate,
+            cutoff_high=self.cutoff_freq_high / self.original_sample_rate,
+        )
+
+    def _extractor_input(self, spect, stft_result):
+        if self.decoder_input == "complex":
+            return stft_result
+        # The floor is applied inside the square root: the gradient of the
+        # unfloored magnitude is undefined where the input is exactly zero,
+        # which occurs in zero-padded batch items.
+        re, im = stft_result[:, 0], stft_result[:, 1]
+        mag = torch.sqrt(re * re + im * im + self.decoder_log_eps ** 2)
+        if self.decoder_input == "mag":
+            return mag.unsqueeze(1)
+        return torch.log(mag).unsqueeze(1)
+
     def forward(self, y, global_step=1):
+        sign = None
+        if self.distortion and self.random_polarity:
+            sign = (
+                torch.randint(0, 2, (y.shape[0], 1), device=y.device) * 2 - 1
+            ).to(y.dtype)
+        if sign is not None and self.random_polarity == "all":
+            y = y * sign
         y_identity = y
-        if self.distortion:
-            # Telephony channel, baseline order: room response, then
-            # background noise, then band-limiting.
+        if self.distortion and self.shift_clean:
+            y_identity = self._random_delay(y)
+        if self.distortion and self.rir_mode == "causal":
+            y_d = self._telephony_causal(
+                y * sign if self.random_polarity == "channel" else y
+            )
+        elif self.distortion:
+            # Legacy telephony channel: room response, background noise,
+            # band-limiting. mode="same" is a centred (non-causal) convolution;
+            # rir_mode: "causal" uses mode="full" truncated to the input length.
             rir = _get_rir(self.original_sample_rate).to(y.device)
-            # mode="same" is centred, so this is acausal: ~145 ms of
-            # reverberation lands before the sound that caused it, and the
-            # signal shifts by the same amount. Kept deliberately to match the
-            # recipe behind the best checkpoint; mode="full" truncated to
-            # y.shape[-1] is the physically correct alternative.
             rir_applied = fftconvolve(y, rir, mode="same")
             snr_db = torch.randint(20, 26, (1,), device=y.device)
             bg_added = add_noise(rir_applied, torch.randn_like(y), snr_db)
@@ -321,34 +496,18 @@ class Decoder(nn.Module):
             y_d = y
 
         spect, phase, stft_result = self.stft.transform(y_d.squeeze(1))
+        stft_result = self._extractor_input(spect, stft_result)
         extracted_wm = self.EX(stft_result).squeeze(1)  # (B, win_dim, length)
-        # Explicitly split the 162-dim vector into two halves of 81-dim each
-        low, high = extracted_wm.chunk(
-            2, dim=1
-        )  # each has shape [B, win_dim / 2, length]
-        low_msg = torch.mean(low, dim=2, keepdim=True).transpose(1, 2)
-        high_msg = torch.mean(high, dim=2, keepdim=True).transpose(1, 2)
-        msg_avg = (
-            low_msg + high_msg
-        ) / 2  # Average the two halves -> shape: [B, 1, 81]
-        # msg = torch.mean(extracted_wm, dim=2, keepdim=True).transpose(1,2)
-        # msg = self.msg_linear_out(msg)
+        # time-average, and average the two frequency halves when freq_repeat
+        msg_avg = self._pool(extracted_wm)
         msg = self.msg_linear_out(msg_avg)
 
-        _, _, stft_result_identity = self.stft.transform(y_identity)
-        extracted_wm_identity = self.EX(stft_result_identity).squeeze(1)
-        low_identity, high_identity = extracted_wm_identity.chunk(
-            2, dim=1
-        )  # each has shape [B, win_dim / 2, length]
-        low_msg_identity = torch.mean(low_identity, dim=2, keepdim=True).transpose(1, 2)
-        high_msg_identity = torch.mean(high_identity, dim=2, keepdim=True).transpose(
-            1, 2
+        spect_identity, _, stft_result_identity = self.stft.transform(y_identity)
+        stft_result_identity = self._extractor_input(
+            spect_identity, stft_result_identity
         )
-        msg_avg_identity = (
-            low_msg_identity + high_msg_identity
-        ) / 2  # Average the two halves -> shape: [B, 1, 81]
-        # msg_identity = torch.mean(extracted_wm_identity,dim=2, keepdim=True).transpose(1,2)
-        # msg_identity = self.msg_linear_out(msg_identity)
+        extracted_wm_identity = self.EX(stft_result_identity).squeeze(1)
+        msg_avg_identity = self._pool(extracted_wm_identity)
         msg_identity = self.msg_linear_out(msg_avg_identity)
         del stft_result, stft_result_identity, extracted_wm, extracted_wm_identity
         return msg, msg_identity

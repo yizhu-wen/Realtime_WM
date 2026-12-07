@@ -1,0 +1,97 @@
+\begin{table*}[t]
+\centering
+\caption{
+Detection results under different audio distortions.
+Acc. denotes detection accuracy, TPR/FPR denotes the true-positive
+and false-positive rates, and AUC denotes the area under the ROC curve.
+}
+\label{tab:distortion_comparison}
+
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l ccc ccc ccc ccc ccc}
+\toprule
+& \multicolumn{3}{c}{\textbf{RT-SW (ours)}}
+& \multicolumn{3}{c}{\textbf{AudioSeal}}
+& \multicolumn{3}{c}{\textbf{WavMark}}
+& \multicolumn{3}{c}{\textbf{Timbre}}
+& \multicolumn{3}{c}{\textbf{SilentCipher}} \\
+
+\cmidrule(lr){2-4}
+\cmidrule(lr){5-7}
+\cmidrule(lr){8-10}
+\cmidrule(lr){11-13}
+\cmidrule(lr){14-16}
+
+\textbf{Distortion}
+& \textbf{Acc.} & \textbf{TPR/FPR} & \textbf{AUC}
+& \textbf{Acc.} & \textbf{TPR/FPR} & \textbf{AUC}
+& \textbf{Acc.} & \textbf{TPR/FPR} & \textbf{AUC}
+& \textbf{Acc.} & \textbf{TPR/FPR} & \textbf{AUC}
+& \textbf{Acc.} & \textbf{TPR/FPR} & \textbf{AUC} \\
+\midrule
+Boost
+& 0.982 & 0.952/0.0100 & 0.994
+& 1.000 & 1.000/0.0097 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0101 & 0.999
+& 0.999 & 0.998/0.0107 & 0.999 \\
+
+Duck
+& 0.981 & 0.948/0.0099 & 0.994
+& 1.000 & 1.000/0.0108 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0091 & 1.000
+& 0.999 & 0.999/0.0109 & 0.999 \\
+
+MP3 64 kbps
+& 0.981 & 0.948/0.0109 & 0.993
+& 1.000 & 1.000/0.0093 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0100 & 0.999
+& 0.964 & 0.937/0.0091 & 0.969 \\
+
+AAC 64 kbps
+& 0.982 & 0.950/0.0099 & 0.994
+& 1.000 & 1.000/0.0101 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0095 & 1.000
+& 0.862 & 0.760/0.0106 & 0.878 \\
+
+Cropping
+& 0.981 & 0.947/0.0102 & 0.994
+& 1.000 & 1.000/0.0096 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0112 & 1.000
+& 0.999 & 0.998/0.0093 & 0.999 \\
+
+Ogg Vorbis
+& 0.980 & 0.945/0.0093 & 0.993
+& 1.000 & 1.000/0.0106 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0112 & 0.999
+& 0.961 & 0.932/0.0098 & 0.966 \\
+
+Speech Mix (-15 dB)
+& 0.967 & 0.909/0.0093 & 0.990
+& 1.000 & 1.000/0.0108 & 1.000
+& 0.999 & 0.998/0.0100 & 0.999
+& 1.000 & 1.000/0.0099 & 0.999
+& 0.948 & 0.908/0.0111 & 0.953 \\
+
+Sample Suppression
+& 0.981 & 0.947/0.0092 & 0.994
+& 1.000 & 1.000/0.0103 & 1.000
+& 1.000 & 1.000/0.0100 & 1.000
+& 1.000 & 1.000/0.0108 & 0.999
+& 0.884 & 0.798/0.0079 & 0.900 \\
+
+Pink Noise (20 dB)
+& 0.931 & 0.806/0.0093 & 0.972
+& 0.971 & 0.986/0.0102 & 0.999
+& 0.802 & 0.667/0.0100 & 0.832
+& 1.000 & 1.000/0.0095 & 0.999
+& 0.502 & 0.016/0.0094 & 0.507 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}

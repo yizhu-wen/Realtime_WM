@@ -1,15 +1,11 @@
 """Append the paper-suite rows to the main distortion table as one table.
 
-The two suites were each calibrated on their own pooled negatives, so simply
-concatenating the .tex files would put two different operating points in one
-table. Here every method gets ONE threshold, pooled over the negatives of all
-reported conditions in both suites, and every row is recomputed against it.
+detect_report.py calibrates each suite on its own pooled negatives. Here every
+method gets one threshold, calibrated on the negatives of all reported rows of
+both suites, and every row is recomputed with it.
 
-AUC is exact, not bootstrapped: the scores are small integers, so
-P(pos > neg) + 0.5 P(pos == neg) follows from the two histograms in O(bins).
-That matches sklearn to 1e-12 and is ~100x faster, which matters because the
-LaTeX tables carry point estimates only -- the bootstrap exists solely for the
-workbook's CI columns.
+AUC is computed exactly from the two score histograms,
+P(pos > neg) + 0.5 P(pos == neg); the scores are small integers.
 """
 
 import os
@@ -24,14 +20,11 @@ from detect_report import (DL_ROWS, PAPER_ROWS, METHODS, DATASETS,  # noqa: E402
 
 SUITES = [("results/detect", DL_ROWS), ("results/detect_paper", PAPER_ROWS)]
 
-# Rows scored and stored, but not reported in the combined table. Removing a
-# name here restores it; nothing needs re-running.
-EXCLUDE = {"gaussian_noise_20", "speech_mix_-15dB", "duck", "boost",
-           "resample_8k",
-           # reencode is a lossless WAV round-trip: byte-identical scores to
-           # "No Distortion" for three of five methods. cropping separates the
-           # methods by 0.019 accuracy, so it distinguishes nothing.
-           "reencode", "crop_end"}
+# Rows that are stored but not included in the combined table. Remove a name
+# from this set to include the row; no re-scoring is needed. All rows are
+# reported in the per-suite tables written by detect_report.py.
+EXCLUDE = {"speech_mix_-15dB", "duck", "boost",
+           "resample_8k", "reencode", "crop_end"}
 
 # Rows forced to the end, in this order.
 LAST = ["phone_call"]
@@ -112,10 +105,9 @@ AUX_TAIL = r"""        \bottomrule
 
 
 def write_aux_style(path, rows_all, data, thr, payload, nd=3):
-    """AudioSeal-style layout: Acc with TPR/FPR as small grey \aux text, one
-    AUC column per method, and only the telephony row emphasised.
-    Bolding winners elsewhere would point the reader at whichever baseline
-    leads on conditions where every method exceeds 0.98."""
+    """AudioSeal-style layout: Acc with TPR/FPR as small grey \aux text and
+    one AUC column per method. In the rows listed in LAST the best accuracy
+    and the best AUC are set in bold."""
     def cell(meth, k):
         p, n = data[meth][k]
         t, g, nb = thr[meth]
@@ -127,15 +119,15 @@ def write_aux_style(path, rows_all, data, thr, payload, nd=3):
         label = RELABEL.get(k, label)
         vals = {m: cell(m, k) for m in METHODS if k in data.get(m, {})}
         cells = []
-        # emphasise only the telephony row: the claim is competitive-plus-
-        # streaming, and bolding winners where everything exceeds 0.98 points
-        # the reader at the baselines
+        best_a = max(round(v[0], nd) for v in vals.values()) if vals else None
+        best_u = max(round(v[3], nd) for v in vals.values()) if vals else None
         for m in METHODS:
             if m not in vals:
                 cells.append("-- & --"); continue
             a, tp, fp, au = vals[m]
-            b = r"\bf " if (k in LAST and m == "RT-SW") else ""
-            cells.append(f"{b}{a:.{nd}f} \\aux{{{tp:.{nd}f}/{fp:.{nd}f}}} & {b}{au:.{nd}f}")
+            ba = r"\bf " if (k in LAST and round(a, nd) == best_a) else ""
+            bu = r"\bf " if (k in LAST and round(au, nd) == best_u) else ""
+            cells.append(f"{ba}{a:.{nd}f} \\aux{{{tp:.{nd}f}/{fp:.{nd}f}}} & {bu}{au:.{nd}f}")
         body.append(f"        {label} & " + " & ".join(cells) + r" \\")
 
     open(path, "w").write(AUX_TEX + "\n".join(body) + "\n" + AUX_TAIL)
@@ -155,7 +147,7 @@ def main():
             data.setdefault(meth, {}).update(byrow)
         print(f"  {indir}: {len(present)} rows, {len(s)} methods")
 
-    # phone call reads as the conclusion of the table, so it goes last
+    # rows in LAST go at the end of the table
     rows_all = ([r for r in rows_all if r[1] not in LAST]
                 + [r for k in LAST for r in rows_all if r[1] == k])
 
@@ -180,7 +172,6 @@ def main():
         for meth in METHODS:
             if k not in data.get(meth, {}):
                 parts.append("& -- & -- & --"); continue
-            p, n = data[meth][k].__iter__(), None
             p, n = data[meth][k]
             t, g, nb = thr[meth]
             rej = lambda s: float(np.mean(s >= t) + g * np.mean(s == t - 1))

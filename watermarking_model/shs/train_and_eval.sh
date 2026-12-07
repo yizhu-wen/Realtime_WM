@@ -1,13 +1,16 @@
 #!/bin/bash
-# Full training, then the distortion evaluation on the final checkpoint.
+# Full training, then the bit-accuracy evaluation on the final checkpoint.
 # Launch detached:  setsid nohup ./shs/train_and_eval.sh > LOG 2>&1 < /dev/null &
+#
+#   PY          python interpreter                    (default: python)
+#   TRAIN_CFG   train config                          (default: config/train.yaml)
+#   N_ITEMS     clips per corpus for evaluate.py      (default: 200)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-PY=/home/yizwen/.conda/envs/timbrewm/bin/python
+PY="${PY:-python}"
 TRAIN_CFG="${TRAIN_CFG:-config/train.yaml}"
 N_ITEMS="${N_ITEMS:-200}"
-: "${WANDB_API_KEY:?WANDB_API_KEY must be set}"
 
 echo "### TRAINING START $(date -Is)"
 $PY train.py -p config/process.yaml -m config/model.yaml -t "$TRAIN_CFG"

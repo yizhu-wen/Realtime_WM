@@ -1,0 +1,42 @@
+# Legacy model (checkpoints/rtsw_ep20.pth.tar): complex-STFT decoder input,
+# Silero VAD gate on 32 ms packets, telephony layer with a single VOiCES RIR
+# applied as a centred convolution. Kept for backward compatibility; the
+# current default is config/train.yaml.
+adv: True            # enable the discriminator
+
+path:
+  raw_path: "../data/LibriSpeech_wav"
+  ckpt: "results/ckpt_legacy_complex/"
+  log_path: "results/log_legacy_complex/"
+
+watermark:
+  length: 10                # message length in bits
+  delay_amt_second: 0.5     # hop between successive watermark chunks
+  future_amt_second: 0.5    # lookahead the encoder is allowed
+
+optimize:
+  lr: 0.0001
+  # Loss weights. With adv enabled, train.py sets the message weight to
+  # lambda_a after the first step unless optimize.lambda_m_eff is given.
+  lambda_e: 1.       # waveform MSE
+  lambda_m: 10.      # message MSE
+  lambda_b: 1.       # TF-loudness
+  lambda_a: 0.01     # adversarial
+  batch_size: 8
+  step_size: 5000    # large value means do not decay
+  gamma: 0.98
+  betas: [0.9, 0.98]
+  eps: 0.000000001
+  weight_decay: 0.0
+  distortion: true          # RIR + noise + bandpass before decoding
+
+iter:
+  epoch: 20
+  save_circle: 5      # checkpoint every N epochs
+  show_circle: 1000   # log every N steps
+  data_divider: 1     # train on 1/N of the data
+
+wandb:
+  enabled: true       # requires a one-time `wandb login`; false trains without logging
+  project: "real-time-voice-watermark"
+  name: "rtsw_legacy_complex_20ep"

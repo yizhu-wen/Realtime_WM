@@ -16,14 +16,12 @@ Binomial(n_bits, 0.5), so the negatives are an empirical null.
 
 Threshold
 ---------
-One threshold per method, not per cell. A deployed detector has a single
-operating point, and a per-cell threshold would be fitted to ~2300 negatives
-whose 1% quantile rests on ~23 samples. Pooling every negative a method
-produced (4 corpora x 10 channels, ~86k draws) resolves that quantile far
-better, and unwatermarked audio is close to Binomial(n, 0.5) whatever channel
-it passed through. The threshold is the smallest integer whose pooled FPR is
-at or below the target, so the realised FPR lands under 1% rather than on it:
-the statistic is discrete and cannot hit an arbitrary rate exactly.
+One threshold per method, calibrated on all negatives of that method pooled
+over corpora and distortions (4 corpora x 10 distortions, ~86k draws); the
+score of unwatermarked audio is close to Binomial(n, 0.5) for every distortion.
+The deterministic threshold is the smallest integer whose pooled FPR is at or
+below the target. Because the statistic is discrete, the realised FPR is below
+the target; the randomised rule (calibrate_randomized) meets it exactly.
 
     python detect_report.py --in results/detect --out results/evals
 """
@@ -40,7 +38,8 @@ from sklearn.metrics import roc_auc_score
 DL_ROWS = [
     ("No Distortion", "none"),
     ("Resample (8k)", "resample_8k"),
-    ("Gaussian Noise", "gaussian_noise_20"),
+    # white Gaussian noise at 10 dB SNR (ratio 20, SNR = ratio / 2 dB)
+    ("Gaussian Noise (10 dB)", "gaussian_noise_20"),
     ("Median Filter", "median_filter"),
     ("Low-pass 4k", "low_pass_4k"),
     ("High-pass 500", "high_pass_500"),
@@ -51,8 +50,7 @@ DL_ROWS = [
 ]
 
 # The attacks reported from the AudioSeal / Timbre / SilentCipher suites.
-# pink_noise and time_jitter are scored and stored in the npz but not reported;
-# drop them from this list to restore them.
+# Further stored rows (see EXTRA_ROW_NAMES) are added with --extra_rows.
 PAPER_ROWS = [
     ("Boost", "boost"),
     ("Duck", "duck"),
@@ -65,20 +63,49 @@ PAPER_ROWS = [
     ("Sample Suppression", "sample_suppress"),
 ]
 
-# Which suite a results directory holds is discoverable from the files
-# themselves, so the report does not need to be told.
+# detect_eval.py --suite causal: causal telephony channel, held-out RIRs,
+# random delay, and telephony codecs.
+CAUSAL_ROWS = [
+    ("No Distortion", "none"),
+    ("Gaussian Noise (10 dB)", "gaussian_noise_20"),
+    ("Phone (non-causal RIR)", "phone_call"),
+    ("Phone, causal VOiCES RIR", "phone_causal_voices"),
+    ("Phone, causal held-out RIRs", "phone_causal_unseen"),
+    ("Phone, causal VOiCES + delay", "phone_causal_voices_dly"),
+    ("Phone, causal held-out + delay", "phone_causal_unseen_dly"),
+    ("Random Delay (<10 ms)", "random_delay"),
+    ("Opus 12 kbps NB", "opus_12k_nb"),
+    ("G.711 mu-law", "g711_mulaw"),
+]
+
+# The suite of a results directory is detected from its files (select_rows).
 ROWS = DL_ROWS
 
 
-def select_rows(indir):
+# Rows that are stored but not part of the default tables; add them to a
+# report with --extra_rows.
+EXTRA_ROW_NAMES = {
+    "pink_noise": "Pink Noise (20 dB)",
+    "time_jitter": "Time Jitter",
+    "mp3_128": "MP3 128 kbps",
+    "aac_128": "AAC 128 kbps",
+}
+
+
+def select_rows(indir, extra=()):
     """Pick the row set matching the scores actually present."""
     global ROWS
     import glob as _g
     for f in sorted(_g.glob(os.path.join(indir, "*.npz"))):
         keys = set(np.load(f, allow_pickle=True).files)
-        for name, rows in (("paper", PAPER_ROWS), ("dl", DL_ROWS)):
+        for name, rows in (("causal", CAUSAL_ROWS), ("paper", PAPER_ROWS),
+                           ("dl", DL_ROWS)):
             if all(f"pos_{k}" in keys for _, k in rows):
-                ROWS = rows
+                have = {k for _, k in rows}
+                ROWS = list(rows) + [
+                    (EXTRA_ROW_NAMES.get(k, k), k) for k in extra
+                    if f"pos_{k}" in keys and k not in have]
+                rows = ROWS
                 print(f"  distortion suite: {name} ({len(rows)} rows)")
                 return rows
     raise SystemExit(f"{indir}: no npz matches either known distortion suite")
@@ -98,8 +125,7 @@ Z = 1.959963984540054  # two-sided 95%
 
 
 def wilson(k, n, z=Z):
-    """Wilson score interval. Normal approximation collapses at p near 0 or 1,
-    which is exactly where TPR and FPR sit here."""
+    """Wilson score interval (well-behaved for proportions near 0 or 1)."""
     if n == 0:
         return (float("nan"), float("nan"))
     p = k / n
@@ -113,10 +139,8 @@ def auc_ci(pos, neg, n_boot=2000, seed=0):
     """AUC with a paired cluster bootstrap CI.
 
     Each clip contributes one positive and one negative at the same index, so
-    the two classes are correlated: a hard utterance drags both down together.
-    Resampling the classes independently would throw that pairing away and
-    misstate the interval, so the bootstrap resamples *clips*, carrying each
-    clip's positive and negative along together.
+    the two classes are correlated. The bootstrap therefore resamples clips,
+    keeping each clip's positive and negative together.
     """
     pos = np.asarray(pos, float)
     neg = np.asarray(neg, float)
@@ -150,13 +174,12 @@ def calibrate(neg, n_bits, target=TARGET_FPR):
 def calibrate_randomized(neg, n_bits, target=TARGET_FPR):
     """Randomised Neyman-Pearson threshold hitting the target FPR exactly.
 
-    The statistic is an integer bit count, so the attainable FPRs are a ladder
-    whose spacing is set by the payload size. At 10 bits the only rungs near 1%
-    are 1.07% (t=9) and 0.098% (t=10), so a deterministic threshold holds a
-    10-bit method to a rate 10x stricter than a 40-bit one and its TPR is not
-    comparable. The standard remedy rejects outright above t and with
-    probability gamma exactly at t-1, which lands on the target for every
-    payload size and makes TPRs comparable across methods.
+    The statistic is an integer bit count, so only a discrete set of FPRs is
+    attainable with a deterministic threshold, and the set depends on the
+    payload size: at 10 bits the values nearest 1% are 1.07% (t=9) and 0.098%
+    (t=10). The randomised rule rejects when the score is >= t, and with
+    probability gamma when it equals t-1. It attains the target FPR exactly
+    for every payload size, so TPRs are comparable across methods.
     """
     t = calibrate(neg, n_bits, target)
     above = float(np.mean(neg >= t))
@@ -206,12 +229,9 @@ def cell(pos, neg, n_bits, thr, rand=None, seed=0):
 def load(indir):
     """{method: {dataset: {'pos'/'neg': {row: array}, 'n_bits': int}}}
 
-    A corpus may be split across several files. One process per corpus leaves
-    most of the machine idle once only a few corpora remain -- five workers at
-    98% of one core each with nineteen cores free -- so a corpus can be sharded
-    over disjoint clip ranges. Shards are named
-    ``<Method>_<Corpus>__shardN.npz``; because their clips are disjoint,
-    concatenating them reproduces the whole-corpus result exactly.
+    A corpus may be split across several files (shards over disjoint clip
+    ranges, named ``<Method>_<Corpus>__shardN.npz``). Shards are concatenated,
+    which reproduces the whole-corpus result.
     """
     parts = {}
     for f in sorted(glob.glob(os.path.join(indir, "*.npz"))):
@@ -528,9 +548,12 @@ def main():
     ap.add_argument("--tex_tpr", choices=["deterministic", "exact"],
                     default="deterministic",
                     help="which operating point the LaTeX TPR/FPR column uses")
+    ap.add_argument("--extra_rows", nargs="*", default=[],
+                    help="stored distortions to add to the default rows, "
+                         "e.g. pink_noise")
     args = ap.parse_args()
 
-    select_rows(args.indir)
+    select_rows(args.indir, args.extra_rows)
     data = load(args.indir)
     imp = load_imp(args.impdir) if args.impdir and os.path.isdir(args.impdir) else {}
     if not data:
@@ -565,7 +588,8 @@ def main():
                 k: cell(v["pos"][k], v["neg"][k], n_bits, thr, rand)
                 for _, k in ROWS if k in v["pos"]
             }
-        # Averaged row: pooled clips give the CI, mean-of-corpora the headline.
+        # Summary row: point estimates are the mean of the per-corpus values;
+        # confidence intervals are computed on the pooled clips.
         summary[meth] = {}
         for _, k in ROWS:
             dss = [ds for ds in byds if k in byds[ds]["pos"]]
@@ -581,9 +605,8 @@ def main():
     xlsx = os.path.join(args.out, "detection_metrics.xlsx")
     tex = os.path.join(args.out, "distortion_comparison.tex")
     write_xlsx(xlsx, per, summary, thresholds, order, imp)
-    # Both operating points, always. The deterministic threshold is what a
-    # deployed detector does; the randomised one is the only comparable
-    # TPR across payload sizes. Writing both saves re-running to switch.
+    # Write both operating points: the deterministic threshold and the
+    # randomised exactly-1%-FPR rule.
     write_tex(tex, summary, "deterministic")
     tex_x = os.path.join(args.out, "distortion_comparison_exact1pct.tex")
     write_tex(tex_x, summary, "exact")

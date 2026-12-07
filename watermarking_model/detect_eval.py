@@ -11,7 +11,8 @@ empirical null from which a threshold at a target FPR is calibrated.
 
 Writes an .npz of raw per-utterance scores; aggregate with detect_report.py.
 
-  python detect_eval.py --method RTSW --dataset LibriSpeech-dev --out x.npz
+  python detect_eval.py --method RTSW --dataset LibriSpeech-dev --out x.npz \
+      --ckpt checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar
 """
 
 import argparse
@@ -24,8 +25,10 @@ import numpy as np
 
 warnings.filterwarnings("ignore")
 
-# name -> (attack index in distortions.dl, ratio). "phone_call" is the
-# centred-RIR 300-3400 channel (attack 34), the one the model trained against.
+# name -> (attack index in distortions.dl, ratio).
+#   "gaussian_noise_20": white Gaussian noise with ratio 20, i.e. 10 dB SNR
+#       (see distortion.white_noise: SNR = ratio / 2 dB).
+#   "phone_call": centred-RIR 300-3400 Hz channel (attack 34).
 DISTORTIONS = [
     ("none", 0, 0),
     ("resample_8k", 8, 0),
@@ -37,6 +40,22 @@ DISTORTIONS = [
     ("compression", 29, 0),
     ("noise_suppression", 28, 0),
     ("phone_call", 34, 0),
+]
+
+# --suite causal: the telephony channel applied causally, with held-out RIRs,
+# with a random sub-hop delay, and through telephony codecs. "phone_call" (34)
+# is the non-causal channel of the dl suite, included for reference.
+DISTORTIONS_CAUSAL = [
+    ("none", 0, 0),
+    ("gaussian_noise_20", 9, 20),
+    ("phone_call", 34, 0),
+    ("phone_causal_voices", 30, 0),
+    ("phone_causal_unseen", 35, 0),
+    ("random_delay", 36, 0),
+    ("phone_causal_voices_dly", 37, 0),
+    ("phone_causal_unseen_dly", 38, 0),
+    ("opus_12k_nb", 39, 12),
+    ("g711_mulaw", 40, 0),
 ]
 
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -54,17 +73,18 @@ DATASETS = {k: os.path.abspath(os.environ.get(f"RTSW_{k}", v))
 
 # Wrapper exposing embed(x, rng) / decode(x, msg) for the baseline methods.
 # Only needed when --method is not RTSW.
-BASELINES = os.environ.get("BASELINES_DIR", "/data/yizwen/wm_shift_exp")
+BASELINES = os.environ.get("BASELINES_DIR", os.path.join(REPO, "..", "baselines"))
 
 
 # ---------------------------------------------------------------- methods
 
 
 class RTSWMethod:
-    """This repo's model. Needs the code version the checkpoint was trained
-    with; the caller is responsible for checking that out first."""
+    """RT-SW. The train config must match the checkpoint (--train_config)."""
 
     name, sr, n_bits = "RT-SW", 16000, 10
+
+    train_config = "config/train.yaml"  # set by --train_config
 
     def __init__(self, ckpt):
         import torch
@@ -77,7 +97,7 @@ class RTSWMethod:
         self.dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         pc = yaml.safe_load(open(os.path.join(REPO, "config/process.yaml")))
         mc = yaml.safe_load(open(os.path.join(REPO, "config/model.yaml")))
-        tc = yaml.safe_load(open(os.path.join(REPO, "config/train.yaml")))
+        tc = yaml.safe_load(open(os.path.join(REPO, self.train_config)))
         n = tc["watermark"]["length"]
         self.enc = Encoder(pc, mc, tc, n).to(self.dev).eval()
         self.dec = Decoder(pc, mc, tc, n).to(self.dev).eval()
@@ -156,8 +176,7 @@ def method_sample_rate(method):
 
 
 def list_clips(dataset, sr, min_samples):
-    # soundfile, not torchaudio.info: torchaudio >=2.9 removed info/load in
-    # favour of torchcodec, and .venv-wm ships 2.11.
+    # soundfile rather than torchaudio.info, which torchaudio >= 2.9 removed.
     import soundfile as sf
 
     root = DATASETS[dataset]
@@ -222,11 +241,16 @@ def main():
                     help="one past the last clip index; 0 = to the end")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--suite", choices=["dl", "paper"], default="dl",
+    ap.add_argument("--suite", choices=["dl", "paper", "causal"], default="dl",
                     help="dl = the original distortions.dl chain; "
                          "paper = the 12 selected AudioSeal/Timbre/"
-                         "SilentCipher attacks")
+                         "SilentCipher attacks; causal = causal / held-out "
+                         "RIR / arbitrary-alignment / codec telephony")
+    ap.add_argument("--train_config", default="config/train.yaml",
+                    help="RT-SW only: the train config the checkpoint was "
+                         "built with (sets look-ahead and message length)")
     args = ap.parse_args()
+    RTSWMethod.train_config = args.train_config
 
     import torch
     from distortions.dl import distortion
@@ -239,13 +263,9 @@ def main():
     if args.suite == "paper":
         from distortions.paper_attacks import PaperAttacks
 
-    # Bound the cuFFT plan cache. It keys plans by signal shape and defaults to
-    # 4096 entries, and every clip has a different length, so it grows without
-    # limit: 400 distinct lengths cost 1096 MiB, against 134 MiB at max_size 16.
-    # cuFFT allocates these outside PyTorch's allocator, so they are invisible
-    # to memory_reserved() and empty_cache() never frees them -- which is why
-    # the card filled up despite periodic cache releases, and why the failures
-    # were specifically CUFFT_ALLOC_FAILED.
+    # Bound the cuFFT plan cache. Plans are keyed by signal shape (default
+    # 4096 entries) and every clip has a different length; the plans are
+    # allocated outside PyTorch's allocator and are not freed by empty_cache().
     torch.backends.cuda.cufft_plan_cache.max_size = 16
 
     # The distortion chain must run at the method's own sample rate, or its
@@ -256,12 +276,13 @@ def main():
     pc = yaml.safe_load(open(os.path.join(REPO, "config/process.yaml")))
     pc["audio"]["or_sample_rate"] = sr
     dist = distortion(pc)
+    if args.suite == "causal":
+        dist._test_rirs()  # load the held-out bank now; fails early if unset
 
-    # TimbreWatermarking is a fork of this repo and ships its own `distortions`
-    # package with the same module names but an incompatible STFT (its
-    # transform takes [B, 1, T], ours takes [B, T]). Whichever loads first wins
-    # for both, so build our chain, then drop the package from sys.modules and
-    # take this repo off sys.path before Timbre imports its own copy.
+    # TimbreWatermarking ships its own `distortions` package with the same
+    # module names but a different STFT interface ([B, 1, T] instead of
+    # [B, T]). Build this repo's chain first, then remove the package from
+    # sys.modules and this repo from sys.path before Timbre imports its own.
     if args.method == "Timbre":
         for k in [k for k in sys.modules if k == "distortions" or
                   k.startswith("distortions.")]:
@@ -273,11 +294,9 @@ def main():
     assert m.sr == sr, (m.sr, sr)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-    # Every method is scored on the same clips, so the minimum duration is
-    # RT-SW's for all of them: it needs 2 s of prefill plus the delay and the
-    # lookahead, where the baselines would accept anything over a second.
-    # Filtering per method would hand the baselines 400 extra short LibriSpeech
-    # utterances and make the comparison table meaningless.
+    # Every method is scored on the same clips. The minimum duration is
+    # RT-SW's requirement (2 s of prefill plus the delay and the lookahead)
+    # and is applied to all methods.
     tc = yaml.safe_load(open(os.path.join(REPO, "config/train.yaml")))
     min_s = 2 + tc["watermark"]["delay_amt_second"] + tc["watermark"]["future_amt_second"]
     min_samples = int(min_s * m.sr)
@@ -285,31 +304,26 @@ def main():
         min_samples = int(min_samples / 0.9)   # crop_end removes 10%
 
     clips = list_clips(args.dataset, m.sr, min_samples)
-    # Shuffle before truncating. The file lists are sorted, so a sequential
-    # prefix is one contiguous block of speakers (LibriSpeech) or one stretch
-    # of a single recording session (LJSpeech). The seed is fixed and separate
-    # from --seed, so every method walks the same corpus in the same order and
-    # partial runs stay comparable across methods.
+    # Shuffle before truncating: the file lists are sorted, so a prefix would
+    # cover only a few speakers or sessions. The shuffle seed is fixed and
+    # independent of --seed, so every method sees the clips in the same order.
     np.random.default_rng(0).shuffle(clips)
     if args.n_items:
         clips = clips[: args.n_items]
     print(f"{m.name} / {args.dataset}: {len(clips)} clips, sr {m.sr}, {m.n_bits} bits",
           flush=True)
 
-    # Shard bounds. One process per corpus leaves most of the machine idle
-    # once only a few corpora remain: five workers at 98% of one core each,
-    # with nineteen cores free. Disjoint index ranges over the same shuffled
-    # list let several processes share a corpus; detect_report merges them.
+    # Shard bounds: disjoint index ranges over the same shuffled list let
+    # several processes share a corpus; detect_report.py merges the shards.
     lo = args.start
     hi = args.stop if args.stop else len(clips)
     sharded = lo != 0 or args.stop != 0
     if sharded:
         print(f"  shard: clips [{lo}, {hi})", flush=True)
 
-    # The paper suite replaces the dl.py chain wholesale: different attacks,
-    # applied on numpy at the method's own rate rather than through the torch
-    # distortion module. Everything else -- protocol, resume, sharding,
-    # metrics -- is unchanged, so the two suites are directly comparable.
+    # The paper suite uses the attacks of distortions/paper_attacks.py,
+    # applied on numpy at the method's own rate, instead of the dl.py chain.
+    # Protocol, resume, sharding and metrics are the same for all suites.
     if args.suite == "paper":
         PAPER_12 = ["boost", "duck", "mp3_64", "mp3_128", "aac_64", "aac_128",
                     "pink_noise", "crop_end", "ogg", "time_jitter",
@@ -317,6 +331,8 @@ def main():
         pool = [load(c, m.sr) for c in clips[-20:]]
         pa = PaperAttacks(mixer_pool=pool, seed=0, sr=m.sr)
         active = [(k, None, None) for k in PAPER_12]
+    elif args.suite == "causal":
+        active = DISTORTIONS_CAUSAL
     else:
         active = DISTORTIONS
 
@@ -328,9 +344,8 @@ def main():
     start = 0
 
     # Resume an interrupted run. The clip order is deterministic (shuffled with
-    # a fixed seed), so the first `scanned` entries are exactly the ones already
+    # a fixed seed), so the first `scanned` entries are the ones already
     # attempted, and the message draws are replayed to keep the RNG aligned.
-    # Without this a crash at clip 800 threw away every clip before it.
     if os.path.exists(args.out):
         try:
             prev = np.load(args.out, allow_pickle=True)
@@ -368,14 +383,16 @@ def main():
         if i < start:
             continue
         try:
+            # Clip-indexed draws: every method gets the same held-out RIRs
+            # and the same delays on clip i, across shards and resumes.
+            dist.reseed(i)
             x = load(f, m.sr)
             y, msg = m.embed(x, rng)
             if y is None:
                 continue
             neg_msg = m.random_msg(rng)  # independent null message, native format
-            # Score the whole clip before committing any of it. A codec or
-            # resampler that throws partway through would otherwise leave the
-            # arrays ragged and, worse, silently break the positive/negative
+            # Score all distortions of a clip before storing any of them, so
+            # that a failure partway through cannot break the positive/negative
             # pairing that the clip-level bootstrap relies on.
             p_i, n_i = {}, {}
             for nm, idx, ratio in active:
@@ -391,28 +408,15 @@ def main():
             used += 1
         except Exception as e:
             print(f"  clip {i} failed: {type(e).__name__}: {str(e)[:90]}", flush=True)
-        # Checkpoint often. WavMark costs ~10 s of compute per second of
-        # audio, so 200 clips is nearly two hours of silence with no partial
-        # result and no way to measure the rate.
-        # Release cached blocks often. Once per 50-clip checkpoint was not
-        # enough: at SilentCipher's ~32 s/clip that is 27 minutes between
-        # calls, and jobs still grew to 8-13 GB, taking the card to 91% full.
-        # Every 10 clips is a few minutes and costs nothing measurable.
+        # Release cached GPU blocks every 10 clips; checkpoint every 50.
         if (i + 1) % 10 == 0:
             torch.cuda.empty_cache()
         if (i + 1) % 50 == 0:
             print(f"  {i+1}/{len(clips)} ({used} used)", flush=True)
-            # Checkpoint. Because the clip order is shuffled, whatever has been
-            # scored so far is a uniform random sample of the corpus, so a run
-            # stopped early is a valid smaller-N result rather than a biased
-            # prefix. Lets a slow method be cut short without losing its work.
+            # Checkpoint. The clip order is shuffled, so the clips scored so
+            # far are a uniform random sample of the corpus.
             save(args.out, m, args.dataset, names, pos, neg, used,
                  done=False, scanned=i + 1)
-            # Release cached blocks back to the driver. Even with
-            # expandable_segments the caching allocator grows with job age --
-            # one Timbre job went 3.5 GB to 9.5 GB over 80 minutes -- and with
-            # twelve workers on one card that ends in cuFFT allocation
-            # failures. Once per checkpoint is far too rare to cost throughput.
             torch.cuda.empty_cache()
 
     save(args.out, m, args.dataset, names, pos, neg, used,

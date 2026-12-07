@@ -1,11 +1,10 @@
 """Evaluate a watermarking checkpoint: bit accuracy per dataset per distortion.
 
-Runs at batch size 1 by default. Batched evaluation pads short items to the
-batch maximum, and the encoder writes a watermark into that padding which the
-decoder's mean over the time axis then reads back -- worth ~7-9 accuracy points
-that do not exist at inference on a single utterance.
+Runs at batch size 1 by default, so no item is zero-padded. In a batch, short
+items are padded to the longest one; a watermark written into that padding
+would be read by the decoder's time average and change the measured accuracy.
 
-    python evaluate.py --ckpt checkpoints/rtsw_ep20.pth.tar
+    python evaluate.py --ckpt checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar
 """
 
 import argparse
@@ -47,7 +46,20 @@ DISTORTIONS = [
     ("noise_suppression", 28, 0),
     ("phone_call_legacy", 33, 0),
     ("phone_call_trainmatch", 34, 0),
+    # Causal channels. 30 is the VOiCES RIR applied causally; 35 draws from a
+    # held-out bank and is skipped unless RTSW_TEST_RIR_LIST names one.
+    ("phone_causal_voices", 30, 0),
+    ("phone_causal_unseen", 35, 0),
+    # The same at an arbitrary sample alignment (random 1..10 ms delay first).
+    ("random_delay", 36, 0),
+    ("phone_causal_voices_dly", 37, 0),
+    ("phone_causal_unseen_dly", 38, 0),
+    # Telephony codecs at 8 kHz; not part of the training distortions.
+    ("opus_12k_nb", 39, 12),
+    ("g711_mulaw", 40, 0),
 ]
+if not os.environ.get("RTSW_TEST_RIR_LIST"):
+    DISTORTIONS = [d for d in DISTORTIONS if d[1] not in (35, 38)]
 
 
 class FlatWavDataset(torch.utils.data.Dataset):
@@ -130,6 +142,7 @@ def evaluate(encoder, decoder, dataset, msg_length, sample_rate, distorter, n_it
         msg = (
             torch.randint(0, 2, (1, 1, msg_length), device=device).float() * 2
         ) - 1
+        distorter.reseed(i)  # same RIR / delay draws for every checkpoint
         with torch.no_grad():
             out = encoder(x, msg, 1)
             if out is None:  # too short for even one chunk

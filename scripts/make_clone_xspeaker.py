@@ -1,6 +1,6 @@
 """Cross-speaker voice cloning: each clip speaks one utterance's text in a
-*different* speaker's voice. No real audio survives -- every sample is model
-output. This is the voice-cloning threat model AudioSeal motivates.
+*different* speaker's voice. Every sample is model output; no recorded audio
+is retained.
 
 Pairing is a cyclic shift over the sorted speaker list, which guarantees no
 self-pairs and makes every speaker donate its voice exactly as often as it
@@ -12,9 +12,7 @@ id-seeded RNG, so the pairing is reproducible and independent of pool order.
 
 Needs: pip install f5-tts       (~10 s per clip on a GPU; resumable)
 
-Note: the published set used F5-TTS as an open stand-in for Voicebox, whose
-weights were never released. Absolute numbers will not match papers that used
-Voicebox; state the substitution if you publish.
+The corpus is generated with F5-TTS.
 """
 import argparse, glob, json, os, random, sys
 

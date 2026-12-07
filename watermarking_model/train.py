@@ -33,10 +33,8 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 if torch.cuda.is_available():
     pc = torch.backends.cuda.cufft_plan_cache
-    pc.max_size = 512  # start here
+    pc.max_size = 512
 
-    # optional warmup logic
-    # run a few warmup batches first, then:
     used = pc.size
     headroom = int(pc.max_size * 1.2)  # 20 percent headroom
     pc.max_size = max(pc.max_size, headroom)
@@ -63,8 +61,11 @@ def generate_random_msg(batch_size, msg_length, device):
 
 
 # Set random seed for reproducibility
-SEED = 2022
+SEED = int(os.environ.get("RTSW_SEED", 2022))
 set_random_seed(SEED)
+
+# Data-loader workers per split.
+NUM_WORKERS = int(os.environ.get("RTSW_NUM_WORKERS", 20))
 
 logging_mark = "#" * 20
 # warnings.filterwarnings("ignore")
@@ -72,33 +73,50 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
-def resolve_wandb_key():
-    """Return the wandb API key, or None to fall back to a cached `wandb login`.
+def check_wandb_login():
+    """Log in to wandb, or stop with instructions if no credential is available.
 
-    Checked before the dataset scan so a missing credential fails in seconds
-    rather than after several minutes of scanning the corpus.
+    Called before the dataset scan so that a missing credential is reported
+    immediately. wandb reads the credential from its own environment variable
+    or from a cached `wandb login`.
     """
-    key = os.environ.get("WANDB_API_KEY")
-    if key:
-        return key
-    if os.path.exists(os.path.expanduser("~/.netrc")):
-        return None  # let wandb pick up the cached login
-    raise SystemExit(
-        "wandb.enabled is true in the train config but WANDB_API_KEY is not set.\n"
-        "  Set it:  export WANDB_API_KEY=<your key>\n"
-        "           (add that line to ~/.bashrc to make it permanent)\n"
-        "  Or:      set wandb.enabled: false in the train config to train without logging."
-    )
+    try:
+        wandb.login()
+    except Exception as e:
+        raise SystemExit(
+            f"wandb.enabled is true in the train config but wandb login failed ({e}).\n"
+            "  Run `wandb login` once, or set wandb.enabled: false in the train\n"
+            "  config to train without logging."
+        )
 
 
 def main(configs, restore_ckpt=None):
     logging.info("main function")
     process_config, model_config, train_config = configs
 
-    # Fail fast on a missing wandb credential, before the slow dataset scan.
-    wandb_key = resolve_wandb_key() if train_config["wandb"]["enabled"] else None
+    # Check the wandb credential before the dataset scan.
+    if train_config["wandb"]["enabled"]:
+        check_wandb_login()
 
-    pre_step = 0
+    # Message-only warm-up: for the first `pre_step` steps the generator loss
+    # is the message term plus the adversarial term; the waveform and loudness
+    # terms are added afterwards.
+    pre_step = int(train_config["optimize"].get("pre_step", 0))
+
+    # Batches are zero-padded at the tail to the longest item.
+    # watermark.hide_pad_from_decoder (default false) removes the watermark
+    # from the padded tail in the decoder input, so the message loss is
+    # computed on speech only. The waveform, loudness and adversarial losses
+    # still see the full encoder output.
+    hide_pad = bool(train_config["watermark"].get("hide_pad_from_decoder", False))
+
+    def _decoder_view(wav_matrix, watermark, sample, y_wm):
+        if not hide_pad:
+            return y_wm
+        T = wav_matrix.shape[-1]
+        valid = T - sample["pad_num"].to(wav_matrix.device)
+        keep = torch.arange(T, device=wav_matrix.device)[None, :] < valid[:, None]
+        return wav_matrix + watermark * keep.to(watermark.dtype)
     # ---------------- get train dataset
     train_audios = MyDataset(
         process_config=process_config, train_config=train_config, flag="train"
@@ -118,7 +136,7 @@ def main(configs, restore_ckpt=None):
         shuffle=True,
         collate_fn=collate_fn,
         pin_memory=True,  # Enable pin memory for faster data transfer to GPU
-        num_workers=20,  # Enable multiple workers for data loading
+        num_workers=NUM_WORKERS,  # Enable multiple workers for data loading
         persistent_workers=True,  # Keep workers alive between epochs
     )
     val_audios_loader = DataLoader(
@@ -127,7 +145,7 @@ def main(configs, restore_ckpt=None):
         shuffle=False,
         collate_fn=collate_fn,
         pin_memory=True,
-        num_workers=20,
+        num_workers=NUM_WORKERS,
         persistent_workers=True,
     )
     dev_audios_loader = DataLoader(
@@ -136,15 +154,12 @@ def main(configs, restore_ckpt=None):
         shuffle=False,
         collate_fn=collate_fn,
         pin_memory=True,
-        num_workers=20,
+        num_workers=NUM_WORKERS,
         persistent_workers=True,
     )
 
     # Initialize wandb only if enabled in config
     if train_config["wandb"]["enabled"]:
-        # Key comes from WANDB_API_KEY, or None to use a cached `wandb login`.
-        # Never read a key committed to the config file.
-        wandb.login(key=wandb_key)
         wandb.init(
             project=train_config["wandb"]["project"],
             name=train_config["wandb"]["name"],
@@ -255,6 +270,17 @@ def main(configs, restore_ckpt=None):
 
     # ---------------- Loss
     loss = Loss_identity()
+    # optimize.msg_branch_weights applies from epoch
+    # optimize.msg_branch_weights_from_epoch (default 1) on; before that the
+    # two branches are weighted (1, 1).
+    msg_branch_weights = None
+    msg_branch_from = int(
+        train_config["optimize"].get("msg_branch_weights_from_epoch", 1)
+    )
+    if "msg_branch_weights" in train_config["optimize"]:
+        msg_branch_weights = tuple(
+            float(w) for w in train_config["optimize"]["msg_branch_weights"]
+        )
 
     # ---------------- Init logger
     for p in train_config["path"].values():
@@ -285,6 +311,8 @@ def main(configs, restore_ckpt=None):
             lr_sched_d.step()
 
     for ep in range(start_epoch, epoch_num + 1):
+        if msg_branch_weights is not None and ep >= msg_branch_from:
+            loss.msg_branch_weights = msg_branch_weights
         encoder.train()
         decoder.train()
         if train_config["adv"]:
@@ -299,7 +327,6 @@ def main(configs, restore_ckpt=None):
         train_avg_d_loss_on_encoded = 0
         train_avg_d_loss_on_cover = 0
         for sample in track(train_audios_loader):
-            # inside the loop, e.g. every 500 steps
             global_step += 1
             step += 1
             b = sample["matrix"].shape[0]
@@ -310,7 +337,9 @@ def main(configs, restore_ckpt=None):
             waveform_length = (zeros_right - 1) * hop_length if zeros_right > 1 else 0
             end = None if waveform_length == 0 else -waveform_length
             y_wm = wav_matrix + watermark
-            decoded = decoder(y_wm, global_step)
+            decoded = decoder(
+                _decoder_view(wav_matrix, watermark, sample, y_wm), global_step
+            )
             losses = loss.en_de_loss(
                 wav_matrix[:, offset_samples:end],
                 y_wm[:, offset_samples:end],
@@ -327,10 +356,41 @@ def main(configs, restore_ckpt=None):
                     lambda_e * losses[0] + lambda_m * losses[1] + lambda_b * losses[2]
                 )
 
+            # Optional geometric ramp of the loudness weight, in epochs:
+            # lambda_b until lambda_b_ramp_start, then to lambda_b_final at
+            # lambda_b_ramp_end, then held. Absent -> constant lambda_b.
+            if "lambda_b_final" in train_config["optimize"]:
+                _o = train_config["optimize"]
+                _b0 = float(_o.get("lambda_b_ramp_start", 0))
+                _b1 = float(_o["lambda_b_ramp_end"])
+                _tb = (global_step / train_len - _b0) / max(_b1 - _b0, 1e-9)
+                _tb = min(max(_tb, 0.0), 1.0)
+                lambda_b = float(
+                    _o["lambda_b"] * (_o["lambda_b_final"] / _o["lambda_b"]) ** _tb
+                )
+
             # adv
             if train_config["adv"]:
                 lambda_a = lambda_m = train_config["optimize"][
-                    "lambda_a"]  # modify weights of m and a for better convergence
+                    "lambda_a"]  # message and adversarial weights are both set to lambda_a
+                # Optional override of the message weight set on the line
+                # above. Without optimize.lambda_m_eff the message weight is
+                # lambda_a (legacy behaviour).
+                if "lambda_m_eff" in train_config["optimize"]:
+                    lambda_m = train_config["optimize"]["lambda_m_eff"]
+                    # Optional geometric anneal of that weight, in epochs:
+                    # lambda_m_eff until lambda_m_decay_start, then down to
+                    # lambda_m_final at lambda_m_decay_end, then held.
+                    if "lambda_m_final" in train_config["optimize"]:
+                        _o = train_config["optimize"]
+                        _e0 = float(_o.get("lambda_m_decay_start", 0))
+                        _e1 = float(_o["lambda_m_decay_end"])
+                        _t = (global_step / train_len - _e0) / max(_e1 - _e0, 1e-9)
+                        _t = min(max(_t, 0.0), 1.0)
+                        lambda_m = float(
+                            _o["lambda_m_eff"]
+                            * (_o["lambda_m_final"] / _o["lambda_m_eff"]) ** _t
+                        )
                 g_target_label_encoded = torch.full((b, 1), 1, device=device).float()
                 d_on_encoded_for_enc = discriminator(y_wm[:, offset_samples:end])
                 # target label for encoded images should be 'cover', because we want to fool the discriminator
@@ -363,7 +423,7 @@ def main(configs, restore_ckpt=None):
 
                 d_target_label_encoded = torch.full((b, 1), 0, device=device).float()
                 d_on_encoded = discriminator(y_wm[:, offset_samples:end].detach())
-                # target label for encoded images should be 'encoded', because we want discriminator fight with encoder
+                # target label for watermarked audio is "encoded" in the discriminator update
                 d_loss_on_encoded = F.binary_cross_entropy_with_logits(
                     d_on_encoded, d_target_label_encoded
                 )
@@ -495,7 +555,9 @@ def main(configs, restore_ckpt=None):
                 )
                 end = None if waveform_length == 0 else -waveform_length
                 y_wm = wav_matrix + watermark
-                decoded = decoder(y_wm, global_step)
+                decoded = decoder(
+                    _decoder_view(wav_matrix, watermark, sample, y_wm), global_step
+                )
                 losses = loss.en_de_loss(
                     wav_matrix[:, offset_samples:end],
                     y_wm[:, offset_samples:end],
@@ -604,7 +666,9 @@ def main(configs, restore_ckpt=None):
             waveform_length = (zeros_right - 1) * hop_length if zeros_right > 1 else 0
             end = None if waveform_length == 0 else -waveform_length
             y_wm = wav_matrix + watermark
-            decoded = decoder(y_wm, global_step)
+            decoded = decoder(
+                _decoder_view(wav_matrix, watermark, sample, y_wm), global_step
+            )
             losses = loss.en_de_loss(
                 wav_matrix[:, offset_samples:end],
                 y_wm[:, offset_samples:end],

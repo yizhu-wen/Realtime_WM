@@ -1,17 +1,18 @@
 #!/bin/bash
-# Train the real-time watermarking model.
+# Train RT-SW.
 #
-# Expects WANDB_API_KEY in the environment when wandb.enabled is true in
-# config/train.yaml. Add it to your shell profile once:
+#   ./shs/train.sh                                        # config/train.yaml
+#   TRAIN_CFG=config/train_legacy_complex.yaml ./shs/train.sh
 #
-#   echo 'export WANDB_API_KEY=<your key>' >> ~/.bashrc && source ~/.bashrc
-#
-# Never commit the key to config/train.yaml.
+# With wandb.enabled: true in the train config, run `wandb login` once first.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-python train.py \
+PY="${PY:-python}"
+TRAIN_CFG="${TRAIN_CFG:-config/train.yaml}"
+
+$PY train.py \
     -p config/process.yaml \
     -m config/model.yaml \
-    -t config/train.yaml
+    -t "$TRAIN_CFG"

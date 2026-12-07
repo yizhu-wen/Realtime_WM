@@ -322,26 +322,21 @@ wandb/
 results/log/
 
 ### Secrets — never commit
-wandb_api.txt
-*api_key*
+wandb_*.txt
+*_key*
 *_secret*
 .env
 
 ### Training run artifacts (keep on disk, not in git)
 watermarking_model/results/ckpt/
+watermarking_model/results/ckpt_*/
 watermarking_model/results/log/
+watermarking_model/results/log_*/
 watermarking_model/results/samples/
-# evaluation outputs: raw per-utterance scores stay out (regenerable,
-# and rewritten every few minutes), but the tables and workbook are the
-# deliverables and belong in the repo
-watermarking_model/results/evals/*
-!watermarking_model/results/evals/*.tex
-!watermarking_model/results/evals/*.txt
-!watermarking_model/results/evals/*.xlsx
 
-# Raw per-utterance scores ARE shipped: they let anyone rebuild and check every
-# table without repeating ~24 h of GPU evaluation.
-watermarking_model/results/log/
+# Shipped results: raw per-utterance scores (results/detect*/, results/imp/,
+# results/abl/), from which every table can be rebuilt, and the tables and
+# workbooks under results/evals/.
 
 # per-run checkpoint backups
 watermarking_model/results/detect_backup/

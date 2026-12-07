@@ -4,7 +4,8 @@ Measured on the clean/watermarked pair before any channel, so this is
 independent of the detection protocol -- no distortion, no decoding, no
 threshold. One encoder pass per clip.
 
-    python imperceptibility.py --method RTSW --dataset LJSpeech --out x.npz
+    python imperceptibility.py --method RTSW --dataset LJSpeech --out x.npz \
+        --ckpt checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar
 
 SNR is 10*log10(mean(x^2) / mean((y-x)^2)): speech power over watermark power,
 the same definition evaluate.py reports, so the numbers are comparable with the
@@ -73,7 +74,10 @@ def main():
     ap.add_argument("--n_items", type=int, default=0, help="0 = all")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--train_config", default="config/train.yaml",
+                    help="RT-SW only: the train config the checkpoint was built with")
     args = ap.parse_args()
+    RTSWMethod.train_config = args.train_config
 
     import yaml
     from pesq import pesq as pesq_fn

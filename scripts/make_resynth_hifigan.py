@@ -3,9 +3,8 @@ their own mel-spectrograms by HiFi-GAN.
 
 Reproduces the re-synthesis condition of AudioSeal §5.1. The mel is *measured
 from the real recording*; only the waveform reconstruction is neural, so
-content, speaker, prosody and timing are all genuine. The accurate term is
-analysis-resynthesis, not synthetic speech -- say so if you group it with fully
-generated audio.
+content, speaker, prosody and timing are those of the recording. This is
+analysis-resynthesis rather than fully generated speech.
 
     python scripts/make_resynth_hifigan.py --librispeech data/LibriSpeech_wav \
         --out data/resynth_hifigan_wav --n 2000

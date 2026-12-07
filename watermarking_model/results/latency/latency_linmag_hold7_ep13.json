@@ -1,0 +1,103 @@
+{
+  "ckpt": "checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar",
+  "torch": "2.7.1+cu128",
+  "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "runs": {
+    "cuda": {
+      "equivalence": {
+        "wav_s": 12.485,
+        "chunks": 19,
+        "max_abs_err": 1.955777406692505e-08,
+        "wm_peak": 0.021303869783878326,
+        "err_rel_db": -126.26058578491211
+      },
+      "A_predict_chunk": {
+        "mean_ms": 0.6078894902020693,
+        "std_ms": 0.0016435481279254544,
+        "p50_ms": 0.6077224388718605,
+        "p95_ms": 0.6104053929448128,
+        "p99_ms": 0.6136408634483814,
+        "max_ms": 0.6178896874189377,
+        "rtf": 0.0011919401768668025,
+        "deadline_fraction_p99": 0.0012526478457736798
+      },
+      "B_sample_gate_add": {
+        "mean_ms": 0.00017017126083374023,
+        "std_ms": 2.120551103866168e-05,
+        "p50_ms": 0.00016391277313232422,
+        "p95_ms": 0.0002068467438220977,
+        "p99_ms": 0.0002478249371051787,
+        "max_ms": 0.0003650784492492676
+      }
+    },
+    "cpu_1thread": {
+      "equivalence": {
+        "wav_s": 12.485,
+        "chunks": 19,
+        "max_abs_err": 1.1175870895385742e-08,
+        "wm_peak": 0.019852260127663612,
+        "err_rel_db": -131.9391632080078
+      },
+      "A_predict_chunk": {
+        "mean_ms": 219.3307582847774,
+        "std_ms": 5.805569428469651,
+        "p50_ms": 218.90086587518454,
+        "p95_ms": 227.21580807119608,
+        "p99_ms": 228.39264640584588,
+        "max_ms": 229.14485074579716,
+        "rtf": 0.43006031036230863,
+        "deadline_fraction_p99": 0.46622637694482444
+      },
+      "B_sample_gate_add": {
+        "mean_ms": 0.00017170608043670654,
+        "std_ms": 2.3920017351473395e-05,
+        "p50_ms": 0.00016391277313232422,
+        "p95_ms": 0.00020302832126617432,
+        "p99_ms": 0.0002851150929927825,
+        "max_ms": 0.00044889748096466064
+      }
+    },
+    "cpu_4thread": {
+      "equivalence": {
+        "wav_s": 12.485,
+        "chunks": 19,
+        "max_abs_err": 1.1175870895385742e-08,
+        "wm_peak": 0.019852260127663612,
+        "err_rel_db": -131.9391632080078
+      },
+      "A_predict_chunk": {
+        "mean_ms": 62.22233307547867,
+        "std_ms": 2.5951960443793203,
+        "p50_ms": 62.780750915408134,
+        "p95_ms": 64.76446129381655,
+        "p99_ms": 66.68241094797848,
+        "max_ms": 81.37470856308937,
+        "rtf": 0.12200457465780132,
+        "deadline_fraction_p99": 0.13612127777081598
+      },
+      "B_sample_gate_add": {
+        "mean_ms": 0.00018371641635894775,
+        "std_ms": 3.4857102879317426e-05,
+        "p50_ms": 0.0001695007085800171,
+        "p95_ms": 0.00024959444999694824,
+        "p99_ms": 0.0002943165600299835,
+        "max_ms": 0.0005941838026046753
+      }
+    }
+  },
+  "model": {
+    "encoder_learned_params": 486958,
+    "silero_vad_params": 462594,
+    "context_s": 2.050125,
+    "chunk_s": 0.51,
+    "lookahead_frames": 50,
+    "vad_gate": false,
+    "gate_mode": "causal_rms",
+    "live_path_buffer_samples": 0,
+    "live_path_buffer_ms": 0.0,
+    "stream_packet_samples": 1,
+    "deadline_ms": 489.875,
+    "first_watermarked_sample_s": 2.5299375
+  }
+}

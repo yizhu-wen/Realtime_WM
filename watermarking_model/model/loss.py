@@ -129,10 +129,15 @@ class Loss_identity(nn.Module):
         self.embedding_loss = nn.MSELoss()
         self.msg_loss = nn.MSELoss()
         self.tfloudness_loss = TFLoudnessRatio(n_bands=16)
+        # Weights of the (distorted, clean) decoder branches in the message
+        # loss. (1, 1) is the default; train.py overrides it from
+        # optimize.msg_branch_weights when that key is present.
+        self.msg_branch_weights = (1.0, 1.0)
     
     def en_de_loss(self, x, w_x, msg, rec_msg):
         embedding_loss = self.embedding_loss(x, w_x)
-        msg_loss = self.msg_loss(msg, rec_msg[0]) + self.msg_loss(msg, rec_msg[1])
+        w_d, w_c = self.msg_branch_weights
+        msg_loss = w_d * self.msg_loss(msg, rec_msg[0]) + w_c * self.msg_loss(msg, rec_msg[1])
         loudness_loss = self.tfloudness_loss(w_x.unsqueeze(1), x.unsqueeze(1))
         # loudness_loss = torch.tensor(0.0, device='cuda:0')
         return embedding_loss, msg_loss, loudness_loss

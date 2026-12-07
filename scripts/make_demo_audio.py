@@ -3,8 +3,8 @@
 Writes one watermarked wav per method, all at 16 kHz so the page's players are
 directly comparable.
 
-    DATA_ROOT=/data/yizwen python scripts/make_demo_audio.py --method RTSW
-    DATA_ROOT=/data/yizwen python scripts/make_demo_audio.py --method AudioSeal
+    DATA_ROOT=./data python scripts/make_demo_audio.py --method RTSW
+    DATA_ROOT=./data python scripts/make_demo_audio.py --method AudioSeal
 """
 import argparse, os, sys
 import numpy as np, soundfile as sf
@@ -15,7 +15,10 @@ sys.path.insert(0, os.path.join(REPO, "watermarking_model"))
 ap = argparse.ArgumentParser()
 ap.add_argument("--method", required=True)
 ap.add_argument("--clip", default="")
-ap.add_argument("--ckpt", default=os.path.join(REPO, "watermarking_model/checkpoints/rtsw_ep20.pth.tar"))
+ap.add_argument("--ckpt", default=os.path.join(
+    REPO, "watermarking_model/checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar"))
+ap.add_argument("--train_config", default="config/train.yaml",
+                help="RT-SW only: train config matching the checkpoint")
 ap.add_argument("--out", default=os.path.join(REPO, "docs/assets/audio"))
 ap.add_argument("--seed", type=int, default=1234)
 a = ap.parse_args()
@@ -23,6 +26,7 @@ a = ap.parse_args()
 sys.argv = ["x"]
 import detect_eval as de
 
+de.RTSWMethod.train_config = a.train_config
 m = de.RTSWMethod(a.ckpt) if a.method == "RTSW" else de.BaselineMethod(a.method)
 clip = a.clip or sorted(__import__("glob").glob(
     os.path.join(de.DATASETS["LibriSpeech-dev"], "*.wav")))[0]

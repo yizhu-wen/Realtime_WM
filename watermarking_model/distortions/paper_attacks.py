@@ -1,12 +1,11 @@
 """Distortions used by the AudioSeal, Timbre and SilentCipher papers.
 
-Kept separate from `dl.py` (user-supplied) so the existing evaluation path is
-untouched. Every attack takes and returns a 1-D float32 numpy array at 16 kHz.
+Separate from `dl.py`. Every attack takes and returns a 1-D float32 numpy
+array at the method's sample rate.
 
-Parameter choices are stated in PARAMS below. Where a paper gives a figure it
+Parameter choices are stated in PARAMS below. Where a paper gives a value it
 is used; where it only names the attack, a conventional value is chosen and
-noted, because the exact strength changes the numbers and should be visible
-rather than buried.
+noted there.
 """
 
 import os

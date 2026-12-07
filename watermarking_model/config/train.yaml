@@ -1,7 +1,19 @@
+# Default model (checkpoints/rtsw_linmag_0msgate_hold7_ep13.pth.tar):
+# linear-magnitude decoder input, zero-lookahead causal RMS gate, telephony
+# layer with causal convolution over a pool of simulated RIRs and a random
+# sub-hop delay.
+#
+# Loss-weight schedule: after a 2000-step message-only warm-up, the message
+# weight decays geometrically from 1.0 (epoch 2) to 0.1413 (epoch 7) while the
+# loudness weight rises geometrically from 1.0 to 5.433 over the same epochs;
+# both are then held to epoch 13, with the message loss weighted 1.6 : 0.4
+# towards the telephony branch from epoch 8. The released checkpoint was
+# trained with this schedule as two consecutive runs (epochs 1-7, then resumed
+# with --restore_ckpt for epochs 8-13); this file expresses it as one run.
 adv: True            # enable the discriminator
 
 path:
-  raw_path: "/data/yizwen/LibriSpeech_wav"
+  raw_path: "../data/LibriSpeech_wav"
   ckpt: "results/ckpt/"
   log_path: "results/log/"
 
@@ -9,32 +21,67 @@ watermark:
   length: 10                # message length in bits
   delay_amt_second: 0.5     # hop between successive watermark chunks
   future_amt_second: 0.5    # lookahead the encoder is allowed
+  # Zero-lookahead energy gate (model/conv2_mel_modules.py: causal_rms_gate):
+  #   E[n] = (1-a) E[n-1] + a x[n]^2,  a = 1 - exp(-1 / (tau * fs))
+  #   g[n] = clamp((sqrt(E[n] + 1e-12) - thr_lo) / (thr_hi - thr_lo), 0, 1)
+  # g[n] depends on x[0..n] only, so the sender buffers 0 samples. The
+  # thresholds 0.005 / 0.02 are -46 / -34 dBFS; digital silence gives g = 0.
+  gate_mode: "causal_rms"
+  gate_tau_ms: 8.0
+  gate_thr_lo: 0.005
+  gate_thr_hi: 0.02
+  hide_pad_from_decoder: true   # decoder input carries no watermark in the batch padding
+  freq_repeat: true             # message tiled over both halves of the frequency axis
 
 optimize:
   lr: 0.0001
-  # Loss weights. See the note in the README: with lambda_m applied as
-  # configured, the perceptual terms need retuning against it.
   lambda_e: 1.       # waveform MSE
-  lambda_m: 10.      # message MSE
-  lambda_b: 1.       # TF-loudness
+  lambda_m: 10.      # message MSE, first step only (see lambda_m_eff)
+  lambda_b: 1.       # TF-loudness, start value
+  lambda_b_final: 5.433     # geometric ramp from lambda_b, in epochs
+  lambda_b_ramp_start: 2
+  lambda_b_ramp_end: 7
   lambda_a: 0.01     # adversarial
-  batch_size: 8      # remote batch_size=8, local batch_size=2
+  batch_size: 8
   step_size: 5000    # large value means do not decay
   gamma: 0.98
   betas: [0.9, 0.98]
   eps: 0.000000001
   weight_decay: 0.0
-  distortion: true          # RIR + noise + bandpass before decoding
+  distortion: true          # telephony layer before the decoder
+  # Telephony layer: causal convolution with a RIR drawn per item from the
+  # training pool, random delay of 0..159 samples, white noise at 20-25 dB SNR,
+  # 300-3400 Hz band-pass. The training pool is disjoint from the evaluation
+  # RIRs (config/rirs/README.md). rir_root is the unpacked OpenSLR SLR28
+  # archive; the RTSW_RIR_ROOT environment variable overrides it.
+  rir_mode: "causal"
+  rir_root: "../data/RIRS_NOISES"
+  rir_train_list: "config/rirs/train_sim.txt"
+  random_shift_max: 160     # one STFT hop
+  phone_snr_min: 20
+  phone_snr_max: 26         # exclusive
+  shift_clean: false        # no delay on the clean branch
+  random_polarity: false    # the magnitude input is polarity-invariant
+  # Decoder input: sqrt(re^2 + im^2 + eps^2) with eps = decoder_log_eps.
+  decoder_input: "linear_mag"
+  decoder_log_eps: 0.0001
+  pre_step: 2000            # message-only warm-up, in steps
+  # Message weight after the first step, with geometric decay in epochs.
+  lambda_m_eff: 1.0
+  lambda_m_final: 0.1413
+  lambda_m_decay_start: 2
+  lambda_m_decay_end: 7
+  # (telephony branch, clean branch) weights of the message loss.
+  msg_branch_weights: [1.6, 0.4]
+  msg_branch_weights_from_epoch: 8
 
 iter:
-  epoch: 20
-  save_circle: 5      # checkpoint every N epochs
+  epoch: 13
+  save_circle: 1      # checkpoint every N epochs
   show_circle: 1000   # log every N steps
   data_divider: 1     # train on 1/N of the data
 
 wandb:
-  enabled: true
+  enabled: true       # requires a one-time `wandb login`; false trains without logging
   project: "real-time-voice-watermark"
-  name: "plainVAD_20ep_lmeff0.01_band300-3400_sameRIR"
-  # API key is read from the WANDB_API_KEY environment variable.
-  # Do not commit a key here.
+  name: "rtsw_linmag_0ms_gate_13ep"

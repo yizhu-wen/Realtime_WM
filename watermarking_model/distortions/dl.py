@@ -7,6 +7,7 @@ import julius
 from audiomentations import Compose, Mp3Compression
 import kornia
 from distortions.frequency import fixed_STFT
+from distortions.rir_bank import load_rir_bank, sample_rir
 from io import BytesIO
 from pydub import AudioSegment
 from torchaudio.functional import fftconvolve, add_noise
@@ -168,7 +169,12 @@ class distortion(nn.Module):
         y = self.resample_kernel2_re(self.resample_kernel2(y))
         return y
 
-    def white_noise(self, y, ratio=20):  # SNR = 10log(ps/pn)
+    def white_noise(self, y, ratio=20):
+        """Additive white Gaussian noise.
+
+        The noise power is the signal power divided by 10 ** (ratio / 20), so
+        the resulting SNR is ratio / 2 dB: the default ratio=20 gives 10 dB.
+        """
         SNR = ratio
         mean = 0.0
         RMS_s = torch.sqrt(torch.mean(y**2, dim=2))
@@ -550,9 +556,7 @@ class distortion(nn.Module):
         rir, _ = _get_phone_assets(sample_rate)
         rir = rir.to(x.device)
         noise = torch.randn_like(x)
-        # Apply RIR
-        # mode="full" truncated keeps the room response causal; "same" centres it
-        # and puts reverberation before the sound that caused it.
+        # Causal room response: mode="full" truncated to the input length.
         rir_applied = fftconvolve(x, rir, mode="full")[..., : x.shape[-1]]
         snr_db = torch.randint(20, 26, (1,), device=x.device)
         bg_added = add_noise(rir_applied, noise, snr_db)
@@ -568,12 +572,11 @@ class distortion(nn.Module):
     def benign_phone_distortion_legacy(
         self, x: torch.Tensor, ratio, sample_rate: int = 16000
     ):
-        """Pre-2026 phone channel: centred RIR and a 500-2000 Hz band.
+        """Earlier phone channel: centred RIR, noise, 500-2000 Hz band.
 
-        `mode="same"` is not physically realisable -- it puts ~145 ms of
-        reverberation before the sound that caused it -- but checkpoints trained
-        against it decode it far better than the causal version, so it is kept
-        for in-distribution evaluation of those checkpoints.
+        The RIR is applied with `mode="same"`, a centred (non-causal)
+        convolution. Provided for evaluating checkpoints trained with this
+        channel.
         """
         x = x.squeeze(1)
         rir = _get_phone_assets(sample_rate)[0].to(x.device)
@@ -591,8 +594,8 @@ class distortion(nn.Module):
     def benign_phone_distortion_trainmatch(
         self, x: torch.Tensor, ratio, sample_rate: int = 16000
     ):
-        """Centred RIR + noise + 300-3400 Hz: the chain the current training
-        config applies, so this row is the in-distribution phone measurement."""
+        """Centred RIR (`mode="same"`), noise, 300-3400 Hz band: the channel of
+        the legacy training configuration (config/train_legacy_complex.yaml)."""
         x = x.squeeze(1)
         rir = _get_phone_assets(sample_rate)[0].to(x.device)
         rir_applied = fftconvolve(x, rir, mode="same")
@@ -602,6 +605,107 @@ class distortion(nn.Module):
             bg_added, cutoff_low=300 / sample_rate, cutoff_high=3400 / sample_rate
         )
         return y_d.unsqueeze(1)
+
+    # ----- causal channels: held-out RIRs, random delay, telephony codecs -----
+    def reseed(self, key: int):
+        """Seed the random RIR / delay draws from a clip index, so that every
+        method scored on clip `key` gets the same RIRs and the same delays."""
+        self._rng = np.random.default_rng([20261209, int(key)])
+
+    def _draw(self):
+        if getattr(self, "_rng", None) is None:
+            self._rng = np.random.default_rng(20261209)
+        return self._rng
+
+    def _test_rirs(self):
+        """Held-out RIR bank at this chain's sample rate. Named by
+        RTSW_TEST_RIR_LIST (a directory or a manifest; manifest paths are
+        relative to RTSW_RIR_ROOT)."""
+        if getattr(self, "_test_bank", None) is None:
+            spec = os.environ.get("RTSW_TEST_RIR_LIST")
+            if not spec:
+                raise RuntimeError(
+                    "attack 35 needs RTSW_TEST_RIR_LIST (held-out RIR dir or manifest)"
+                )
+            self._test_bank = load_rir_bank(
+                spec, self.sample_rate, root=os.environ.get("RTSW_RIR_ROOT")
+            )
+        return self._test_bank
+
+    def _delay(self, x: torch.Tensor, n: int) -> torch.Tensor:
+        """Delay [..., T] by n samples: zero-fill the start, keep the length."""
+        if n <= 0:
+            return x
+        return torch.nn.functional.pad(x, (n, 0))[..., : x.shape[-1]]
+
+    def random_delay(self, x: torch.Tensor, max_ms: float = 10.0) -> torch.Tensor:
+        """Delay by a uniform draw of 1 .. max_ms (in samples, exclusive of
+        max_ms): never zero and, at 16 kHz, never a whole 10 ms hop."""
+        hi = max(2, int(round(max_ms * 1e-3 * self.sample_rate)))
+        return self._delay(x, int(self._draw().integers(1, hi)))
+
+    def _phone_chain(self, x: torch.Tensor, rir: torch.Tensor) -> torch.Tensor:
+        """[B, 1, T] -> causal RIR -> 20-25 dB white noise -> 300-3400 Hz."""
+        x = x.squeeze(1)
+        rir = rir.to(x.device).reshape(1, -1)
+        rir_applied = fftconvolve(x, rir, mode="full")[..., : x.shape[-1]]
+        snr_db = torch.randint(20, 26, (1,), device=x.device)
+        bg_added = add_noise(rir_applied, torch.randn_like(x), snr_db)
+        y_d = julius.bandpass_filter(
+            bg_added,
+            cutoff_low=300 / self.sample_rate,
+            cutoff_high=3400 / self.sample_rate,
+        )
+        return y_d.unsqueeze(1)
+
+    def benign_phone_distortion_unseen_causal(self, x: torch.Tensor, ratio):
+        """Telephony channel through a held-out measured RIR, applied causally."""
+        return self._phone_chain(x, sample_rir(self._test_rirs(), self._draw()))
+
+    def phone_voices_causal_delayed(self, x: torch.Tensor, ratio):
+        """Attack 30 at an arbitrary sample alignment."""
+        rir = _get_phone_assets(self.sample_rate)[0]
+        return self._phone_chain(self.random_delay(x), rir)
+
+    def phone_unseen_causal_delayed(self, x: torch.Tensor, ratio):
+        """Attack 35 at an arbitrary sample alignment."""
+        return self._phone_chain(
+            self.random_delay(x), sample_rir(self._test_rirs(), self._draw())
+        )
+
+    def voip_codec(self, x: torch.Tensor, ratio, codec: str = "opus"):
+        """Round trip through a real telephony codec with ffmpeg.
+
+        opus : libopus, 8 kHz narrowband VoIP at `ratio` kbps (default 12)
+        g711 : mu-law PCM at 8 kHz
+        Not part of the training distortions.
+        """
+        assert x.ndim == 3 and x.size(1) == 1, "expected [B, 1, T]"
+        B, _, T = x.shape
+        sr = str(int(self.sample_rate))
+        head = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-f", "f32le", "-ar", sr, "-ac", "1", "-i", "pipe:0"]
+        if codec == "opus":
+            kbps = int(ratio) if ratio else 12
+            enc = ["-ar", "8000", "-c:a", "libopus", "-b:a", f"{kbps}k",
+                   "-application", "voip", "-f", "ogg", "pipe:1"]
+        elif codec == "g711":
+            enc = ["-ar", "8000", "-c:a", "pcm_mulaw", "-f", "wav", "pipe:1"]
+        else:
+            raise ValueError(codec)
+        dec = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-i", "pipe:0", "-f", "f32le", "-ar", sr, "-ac", "1", "pipe:1"]
+        outs = []
+        for b in range(B):
+            raw = x[b, 0].detach().cpu().numpy().astype(np.float32).tobytes()
+            coded = subprocess.run(head + enc, input=raw, capture_output=True,
+                                   check=True).stdout
+            pcm = subprocess.run(dec, input=coded, capture_output=True,
+                                 check=True).stdout
+            y = np.frombuffer(pcm, dtype=np.float32)
+            y = y[:T] if y.shape[0] >= T else np.pad(y, (0, T - y.shape[0]))
+            outs.append(y)
+        return torch.from_numpy(np.stack(outs)).unsqueeze(1).to(x.device)
 
     # ----- helper (optional) -----
     def _as_BT(self, x):  # [B,1,T] -> [B,T]
@@ -636,12 +740,12 @@ class distortion(nn.Module):
             13: lambda x: self.medfilt(
                 x, ratio
             ),  # Median Filtering with ratio samples as window
-            14: lambda x: self.low_band_pass(x),  # Low Pass Filtering 2000 Hz
+            14: lambda x: self.low_band_pass(x),  # Low-pass filtering, 5 kHz
             15: lambda x: self.high_band_pass(x),  # High Pass Filtering 500 Hz
-            16: lambda x: self.modify_mel(x, ratio),  # don't need
-            17: lambda x: self.crop_mel_front(x, ratio),  # don't need
-            18: lambda x: self.crop_mel_back(x, ratio),  # don't need
-            19: lambda x: self.crop_mel_wave_front(x, ratio),  # don't need
+            16: lambda x: self.modify_mel(x, ratio),  # unused
+            17: lambda x: self.crop_mel_front(x, ratio),  # unused
+            18: lambda x: self.crop_mel_back(x, ratio),  # unused
+            19: lambda x: self.crop_mel_wave_front(x, ratio),  # unused
             20: lambda x: self.crop_mel_wave_back(
                 x, ratio
             ),  # mask from top with ratio "ratio" and transform back to wav
@@ -666,11 +770,23 @@ class distortion(nn.Module):
             27: lambda x: self.benign_reencode(x, ratio),
             28: lambda x: self.benign_noise_suppression(x, ratio),
             29: lambda x: self.benign_compression(x, ratio),
-            30: lambda x: self.benign_phone_distortion(x, ratio),
-            31: lambda x: self.low_pass_2k(x),  # Low Pass Filtering 2000 Hz
+            # The phone chains take the sample rate explicitly so that the
+            # 300-3400 Hz band is correct for methods that do not run at 16 kHz.
+            30: lambda x: self.benign_phone_distortion(x, ratio, self.sample_rate),
+            31: lambda x: self.low_pass_2k(x),  # Low-pass filtering, 5 kHz
             32: lambda x: self.low_pass_4k(x),  # Low Pass Filtering 4000 Hz
-            33: lambda x: self.benign_phone_distortion_legacy(x, ratio),
-            34: lambda x: self.benign_phone_distortion_trainmatch(x, ratio),
+            33: lambda x: self.benign_phone_distortion_legacy(
+                x, ratio, self.sample_rate
+            ),
+            34: lambda x: self.benign_phone_distortion_trainmatch(
+                x, ratio, self.sample_rate
+            ),
+            35: lambda x: self.benign_phone_distortion_unseen_causal(x, ratio),
+            36: lambda x: self.random_delay(x),  # 1 .. 10 ms, clean otherwise
+            37: lambda x: self.phone_voices_causal_delayed(x, ratio),
+            38: lambda x: self.phone_unseen_causal_delayed(x, ratio),
+            39: lambda x: self.voip_codec(x, ratio, "opus"),  # ratio = kbps
+            40: lambda x: self.voip_codec(x, ratio, "g711"),
         }
 
         x = x.clamp(-1, 1)

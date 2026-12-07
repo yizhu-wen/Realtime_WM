@@ -207,11 +207,15 @@ a{color:var(--accent)}
 cd Realtime_WM
 pip install -r watermarking_model/requirements.txt
 
-bash scripts/download_data.sh ./data        # LibriSpeech + LJSpeech
-bash scripts/run_evaluation.sh              # reproduce the tables</code></pre>
-  <p class="note">The released model is <code>watermarking_model/checkpoints/rtsw_ep20.pth.tar</code>.
-  Per-utterance scores ship with the repository, so every table can be rebuilt without re-running
-  the evaluation.</p>
+bash scripts/download_data.sh ./data        # LibriSpeech, LJSpeech, SLR28 RIRs
+bash scripts/run_evaluation.sh              # evaluate the default model</code></pre>
+  <p class="note">The numbers and audio on this page were produced with
+  <code>watermarking_model/checkpoints/rtsw_ep20.pth.tar</code>
+  (<code>config/train_legacy_complex.yaml</code>); its per-utterance scores and tables are in
+  <code>watermarking_model/results/legacy_complex/</code>. The repository's default model is the
+  0&nbsp;ms causal model described in the README, with its tables in
+  <code>watermarking_model/results/evals/</code>. Per-utterance scores ship with the repository,
+  so every table can be rebuilt without re-running the evaluation.</p>
 </div></section>
 
 <footer><div class="wrap">
