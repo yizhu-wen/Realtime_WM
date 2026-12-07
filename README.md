@@ -49,7 +49,7 @@ Telephony channels, random delay and codecs (`--suite causal`):
 | G.711 mu-law | 96.4 / 0.982 / 0.902 | 100.0 / 1.000 / 1.000 | 99.9 / 1.000 / 1.000 | 100.0 / 0.999 / 1.000 | 67.8 / 0.714 / 0.429 |
 | White Gaussian noise, 10 dB | 50.8 / 0.517 / 0.014 | 78.8 / 0.941 / 0.549 | 50.0 / 0.500 / 0.011 | 87.4 / 0.954 / 0.626 | 50.0 / 0.502 / 0.009 |
 
-Standard distortions (`--suite dl`), plus pink noise from `--suite paper`:
+Standard distortions (`--suite dl`), plus pink noise and speech mix from `--suite paper`:
 
 | Distortion | RT-SW (ours) | AudioSeal | WavMark | Timbre | SilentCipher |
 | --- | --- | --- | --- | --- | --- |
@@ -61,6 +61,7 @@ Standard distortions (`--suite dl`), plus pink noise from `--suite paper`:
 | Re-encode | 97.4 / 0.990 / 0.940 | 100.0 / 1.000 / 1.000 | 100.0 / 1.000 / 1.000 | 100.0 / 0.999 / 1.000 | 99.8 / 0.998 / 0.996 |
 | Compression (MP3) | 97.2 / 0.989 / 0.933 | 100.0 / 1.000 / 1.000 | 100.0 / 1.000 / 1.000 | 100.0 / 1.000 / 1.000 | 99.7 / 0.998 / 0.996 |
 | Noise suppression | 96.2 / 0.980 / 0.909 | 99.8 / 1.000 / 0.999 | 97.8 / 0.981 / 0.962 | 99.8 / 0.998 / 0.996 | 87.0 / 0.894 / 0.790 |
+| Speech mix, -15 dB | 96.7 / 0.990 / 0.909 | 100.0 / 1.000 / 1.000 | 99.9 / 0.999 / 0.998 | 100.0 / 0.999 / 1.000 | 94.8 / 0.953 / 0.908 |
 | Pink noise, 20 dB | 93.1 / 0.972 / 0.806 | 97.1 / 0.999 / 0.986 | 80.2 / 0.832 / 0.667 | 100.0 / 0.999 / 1.000 | 50.2 / 0.507 / 0.016 |
 | White Gaussian noise, 10 dB | 50.8 / 0.518 / 0.016 | 78.9 / 0.942 / 0.550 | 50.0 / 0.500 / 0.011 | 87.4 / 0.955 / 0.642 | 50.1 / 0.506 / 0.010 |
 
